@@ -170,8 +170,31 @@ function logoutFirebase() {
   if (auth) auth.signOut();
 }
 
+/** Format the "added" timestamp (epoch ms) as a Pacific-time date only, e.g. "Oct 18" */
+function formatAddedAtShort(ms) {
+  if (!ms) return "--";
+  const d = new Date(ms);
+  if (isNaN(d)) return "--";
+  return d.toLocaleDateString("en-US", {
+    timeZone: "America/Los_Angeles",
+    month: "short", day: "numeric"
+  });
+}
+function formatAddedAtFull(ms) {
+  if (!ms) return "Added date unknown (trip was created before date tracking)";
+  const d = new Date(ms);
+  if (isNaN(d)) return "Added date unknown";
+  return "Added: " + d.toLocaleString("en-US", {
+    timeZone: "America/Los_Angeles",
+    year: "numeric", month: "short", day: "numeric",
+    hour: "numeric", minute: "2-digit", hour12: true,
+    timeZoneName: "short"
+  });
+}
+
 function tripToFirestore(t) {
   return {
+    addedAt: t.addedAt || null,
     raw: t.raw || "",
     pickupTime: t.pickupTime || "ASAP",
     pickupStatus: t.pickupStatus || "UNASSIGNED",
@@ -182,6 +205,7 @@ function tripToFirestore(t) {
     notes: t.notes || "",
     passenger: t.passenger || "",
     service: t.service || "AMB",
+    highlight: typeof t.highlight === "boolean" ? t.highlight : null,
     updatedAt: firebase.firestore.FieldValue.serverTimestamp()
   };
 }
@@ -189,6 +213,7 @@ function tripToFirestore(t) {
 function firestoreToTrip(id, data) {
   return {
     id,
+    addedAt: typeof data.addedAt === "number" ? data.addedAt : null,
     raw: data.raw || "",
     pickupTime: data.pickupTime || "ASAP",
     pickupStatus: data.pickupStatus || "UNASSIGNED",
@@ -199,6 +224,7 @@ function firestoreToTrip(id, data) {
     notes: data.notes || "",
     passenger: data.passenger || "",
     service: data.service || "AMB",
+    highlight: typeof data.highlight === "boolean" ? data.highlight : null,
     editing: false
   };
 }
@@ -552,6 +578,7 @@ drivers = drivers.map(normalizeDriver);
 
 trips = trips.map(t => ({
   id: t.id || makeId(),
+  addedAt: typeof t.addedAt === "number" ? t.addedAt : null,
   raw: t.raw || "",
   pickupTime: normalizeTime(t.pickupTime || "") || "ASAP",
   pickupStatus: t.pickupStatus || "UNASSIGNED",
@@ -562,6 +589,7 @@ trips = trips.map(t => ({
   notes: t.notes || "",
   passenger: t.passenger || parsePassenger(t.raw || ""),
   service: t.service || detectService(t.raw || ""),
+  highlight: typeof t.highlight === "boolean" ? t.highlight : null,
   editing: false
 }));
 
@@ -874,6 +902,7 @@ function parseTrip(raw, pickupDriver = "", returnDriver = "", pickupTime = "", r
 
   return {
     id: makeId(),
+    addedAt: Date.now(),
     raw,
     pickupDriver,
     returnDriver,
@@ -884,6 +913,7 @@ function parseTrip(raw, pickupDriver = "", returnDriver = "", pickupTime = "", r
     notes: parseNotes(raw),
     passenger: parsePassenger(raw),
     service: detectService(" " + text + " "),
+    highlight: null,
     editing: false
   };
 }
@@ -1188,6 +1218,8 @@ function addTripFromModal() {
   trip.returnStatus = document.getElementById("modalReturnStatus").value || "UNASSIGNED";
   trip.notes = document.getElementById("modalNotes").value || trip.notes;
   trip.passenger = document.getElementById("modalPassenger").value || trip.passenger;
+  const hl = document.getElementById("modalHighlight").value;
+  trip.highlight = hl === "on" ? true : hl === "off" ? false : null;
 
   pushUndo();
   trips.push(trip);
@@ -1238,6 +1270,7 @@ function fillAddTripModal() {
       <label>Return Status<select id="modalReturnStatus" class="statusSelect statusUnassigned" onchange="this.className='statusSelect '+statusClass(this.value)">${statusOptions("UNASSIGNED")}</select></label>
       <label>Notes<input id="modalNotes" class="smallTextInput" placeholder="Notes"></label>
       <label>Patient Name<input id="modalPassenger" class="smallTextInput" placeholder="Patient name"></label>
+      <label>Notes Highlight<select id="modalHighlight" class="driverSelect"><option value="auto">Auto (out of town)</option><option value="on">Highlight</option><option value="off">No highlight</option></select></label>
       <label class="fullAddTrip">Trip Details<textarea id="modalTripRaw" class="tripDetailsInput bigTripBox" placeholder="Paste trip details here, then press Enter" onkeydown="addTripOnEnter(event)"></textarea></label>
     </div>`;
 }
@@ -1304,6 +1337,31 @@ function deleteTrip(id) {
   cloudDeleteTrip(id);
   closeTripActionMenus();
   render();
+}
+
+/** Current notes-cell highlight state: manual choice wins, otherwise the out-of-town rule. */
+function isTripNotesHighlighted(t) {
+  if (t.highlight === true) return true;
+  if (t.highlight === false) return false;
+  const { pickupCity, dropCity } = getTripCities(t.raw || "");
+  return [pickupCity, dropCity].some(c => c && c.toLowerCase() !== "bakersfield");
+}
+
+function toggleTripHighlight(id) {
+  const t = trips.find(x => x.id === id);
+  if (!t) return;
+  pushUndo();
+  t.highlight = !isTripNotesHighlighted(t);
+  saveData();
+  cloudUpsertTrip(t);
+  const tr = document.querySelector(`#allTripsList tr[data-trip-id="${id}"]`);
+  if (tr) {
+    const td = tr.querySelector('td[data-col="notes"]');
+    if (td) td.classList.toggle("outTownNotes", t.highlight);
+    const btn = document.getElementById("tripHighlightBtn_" + id);
+    if (btn) btn.textContent = t.highlight ? "Unhighlight notes" : "Highlight notes";
+  }
+  closeTripActionMenus();
 }
 
 function closeTripActionMenus() {
@@ -1550,6 +1608,12 @@ function createAllTripRow(trip) {
   const service = trip.service || detectService(trip.raw || "");
   if (trip._routeCache == null) trip._routeCache = detectTripRoute(trip.raw || "") || "Local";
   const displayNotes = `${service} :  ${trip._routeCache}`;
+// Highlight trips that involve any city other than Bakersfield.
+// Bakersfield-to-Bakersfield (local) trips are not highlighted.
+const { pickupCity, dropCity } = getTripCities(trip.raw || "");
+const isOutOfTown = [pickupCity, dropCity].some(c => c && c.toLowerCase() !== "bakersfield");
+// trip.highlight: true = forced on, false = forced off, null = automatic (city rule above)
+const isHighlighted = trip.highlight === true || (trip.highlight !== false && isOutOfTown);
 
   tr.innerHTML = `
     <td data-col="driver"><div class="driverAssignCell compactDriverAssign">
@@ -1557,13 +1621,15 @@ function createAllTripRow(trip) {
     </div></td>
     <td data-col="status"><select class="statusSelect ${statusClass(trip.pickupStatus)}" title="Pick status" onchange="this.className='statusSelect '+statusClass(this.value);updateTripField('${trip.id}','pickupStatus',this.value)">${statusOptions(trip.pickupStatus)}</select></td>
     <td data-col="pickup">${timeSelectLazy(trip.pickupTime, "pickup", `updateTripField('${trip.id}','pickupTime',this.value)`)}</td>
-    <td data-col="notes"><textarea class="notesTextArea" rows="1" placeholder="${escapeHtml(displayNotes)}" title="${escapeHtml(trip.notes || displayNotes)}" onchange="updateTripField('${trip.id}','notes',this.value)">${escapeHtml(trip.notes || "")}</textarea></td>
+    <td data-col="notes"${isHighlighted ? ' class="outTownNotes"' : ""}><textarea class="notesTextArea" rows="1" placeholder="${escapeHtml(displayNotes)}" title="${escapeHtml(trip.notes || displayNotes)}" onchange="updateTripField('${trip.id}','notes',this.value)">${escapeHtml(trip.notes || "")}</textarea></td>
     <td data-col="name"><textarea class="patientInput patientTextArea" rows="1" onchange="updateTripField('${trip.id}','passenger',this.value)">${escapeHtml(trip.passenger)}</textarea></td>
     <td data-col="details"><div class="tripDetailCell">
-      <textarea class="tripDetailsInput editableTripDetails" rows="1" onchange="updateTripRaw('${trip.id}',this.value)">${escapeHtml(trip.raw)}</textarea>
+      <textarea class="tripDetailsInput editableTripDetails" rows="2" onchange="updateTripRaw('${trip.id}',this.value)">${escapeHtml(trip.raw)}</textarea>
+      <span class="tripAddedAt" title="${escapeHtml(formatAddedAtFull(trip.addedAt))}">${escapeHtml(formatAddedAtShort(trip.addedAt))}</span>
       <div class="tripActionWrap">
         <button type="button" class="tripActionBtn" title="Trip actions" onclick="toggleTripActionMenu(event,'${trip.id}')">▾</button>
         <div id="tripActionMenu_${trip.id}" class="tripActionMenu">
+          <button type="button" id="tripHighlightBtn_${trip.id}" class="tripActionHighlight" onclick="toggleTripHighlight('${trip.id}')">${isHighlighted ? "Unhighlight notes" : "Highlight notes"}</button>
           <button type="button" class="tripActionDelete" onclick="deleteTrip('${trip.id}')">Delete trip</button>
         </div>
       </div>
@@ -1648,21 +1714,17 @@ function patchTripStatusRow(trip) {
 }
 
 function updateSummaryCountsOnly() {
-  let total = 0, unassigned = 0, assigned = 0, loaded = 0, done = 0, cancelled = 0, hidden = 0;
+  let total = 0, unassigned = 0, done = 0, cancelled = 0, hidden = 0;
   for (const t of trips) {
     if (t.hidden) { hidden++; continue; }
     total++;
     if (!t.pickupDriver && !t.returnDriver) unassigned++;
-    if (t.pickupDriver || t.returnDriver) assigned++;
-    if (t.pickupStatus === "LOADED" || t.returnStatus === "LOADED") loaded++;
     if (t.pickupStatus === "DONE" || t.returnStatus === "DONE") done++;
     if (t.pickupStatus === "CANCELLED" || t.returnStatus === "CANCELLED") cancelled++;
   }
   const setTxt = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
   setTxt("totalTrips", total);
   setTxt("unassignedCount", unassigned);
-  setTxt("assignedCount", assigned);
-  setTxt("loadedCount", loaded);
   setTxt("doneCount", done);
   setTxt("cancelledCount", cancelled);
 }
@@ -1851,6 +1913,7 @@ function setupDriverRowResizer(wrap, handle) {
 }
 
 function renderAllTrips() {
+  hideTripDetailPopup();
   const list = document.getElementById("allTripsList");
   const frag = document.createDocumentFragment();
   const q = searchQuery.trim();
@@ -1870,16 +1933,63 @@ function scrollDriverTripsToBottom() {
     box.scrollTop = box.scrollHeight;
   });
 }
+/* ---- Drivers board: no scrollbar, left/right arrow buttons instead ---- */
+let _driverScrollInit = false;
+let _driverTableObserver = null;
+
+function scrollDriversBoard(dir) {
+  const board = document.getElementById("driversBoard");
+  if (!board) return;
+  board.scrollBy({ left: dir * Math.max(120, board.clientWidth * 0.8), behavior: "smooth" });
+}
+
+// Arrows show only when the driver columns are wider than the screen,
+// and each arrow only when there is more to scroll in that direction.
+function updateDriverScrollButtons() {
+  const board = document.getElementById("driversBoard");
+  const left = document.getElementById("driverScrollLeft");
+  const right = document.getElementById("driverScrollRight");
+  if (!board || !left || !right) return;
+  const max = board.scrollWidth - board.clientWidth;
+  left.hidden = !(max > 1 && board.scrollLeft > 1);
+  right.hidden = !(max > 1 && board.scrollLeft < max - 1);
+}
+
+function initDriverScrollButtons() {
+  if (_driverScrollInit) return;
+  const board = document.getElementById("driversBoard");
+  if (!board) return;
+  _driverScrollInit = true;
+  board.addEventListener("scroll", updateDriverScrollButtons, { passive: true });
+  window.addEventListener("resize", updateDriverScrollButtons);
+  if (window.ResizeObserver) {
+    _driverTableObserver = new ResizeObserver(updateDriverScrollButtons);
+    _driverTableObserver.observe(board);
+  }
+}
+
 function renderDrivers() {
   const board = document.getElementById("driversBoard");
+  initDriverScrollButtons();
+  const prevScrollLeft = board.scrollLeft;
   board.innerHTML = "";
   if (!drivers.length) {
     board.innerHTML = `<div class="emptyText">No drivers added.</div>`;
+    updateDriverScrollButtons();
     return;
   }
-  board.appendChild(createDriverTable());
+  const table = createDriverTable();
+  board.appendChild(table);
   setupResizableDriverTable();
   scrollDriverTripsToBottom();
+  board.scrollLeft = prevScrollLeft;
+  // Column drags change the table width without changing the board's size.
+  if (_driverTableObserver) {
+    _driverTableObserver.disconnect();
+    _driverTableObserver.observe(board);
+    _driverTableObserver.observe(table.querySelector("table") || table);
+  }
+  updateDriverScrollButtons();
 }
 
 let _renderRaf = 0;
@@ -1887,19 +1997,15 @@ function render() {
   if (_renderRaf) cancelAnimationFrame(_renderRaf);
   _renderRaf = requestAnimationFrame(() => {
     _renderRaf = 0;
-    let total = 0, unassigned = 0, assigned = 0, loaded = 0, done = 0, cancelled = 0, hidden = 0;
+    let total = 0, unassigned = 0, done = 0, cancelled = 0;
     for (const t of trips) {
       total++;
       if (!t.pickupDriver && !t.returnDriver) unassigned++;
-      if (t.pickupDriver || t.returnDriver) assigned++;
-      if (t.pickupStatus === "LOADED" || t.returnStatus === "LOADED") loaded++;
       if (t.pickupStatus === "DONE" || t.returnStatus === "DONE") done++;
       if (t.pickupStatus === "CANCELLED" || t.returnStatus === "CANCELLED") cancelled++;
     }
     document.getElementById("totalTrips").textContent = total;
     document.getElementById("unassignedCount").textContent = unassigned;
-    document.getElementById("assignedCount").textContent = assigned;
-    document.getElementById("loadedCount").textContent = loaded;
     document.getElementById("doneCount").textContent = done;
     document.getElementById("cancelledCount").textContent = cancelled;
     renderDrivers();
@@ -2746,8 +2852,103 @@ function updateImportCounts() {
     ` | Showing: ${importedDisplayTrips.length}`;
 }
 
+/* ===== Hover popup: shows the full trip details when hovering a Trip Details cell ===== */
+let _tripPopEl = null;
+let _tripPopTd = null;
+let _tripPopRaf = 0;
+
+function getTripPopEl() {
+  if (!_tripPopEl) {
+    _tripPopEl = document.createElement("div");
+    _tripPopEl.id = "tripDetailPopup";
+    _tripPopEl.className = "tripDetailPopup";
+    document.body.appendChild(_tripPopEl);
+  }
+  return _tripPopEl;
+}
+
+function hideTripDetailPopup() {
+  _tripPopTd = null;
+  if (_tripPopEl) _tripPopEl.style.display = "none";
+}
+
+function positionTripDetailPopup(x, y) {
+  const el = getTripPopEl();
+  const gap = 14;
+  const w = el.offsetWidth;
+  const h = el.offsetHeight;
+  let left = x + gap;
+  let top = y + gap;
+  if (left + w > window.innerWidth - 8) left = Math.max(8, x - w - gap);
+  if (top + h > window.innerHeight - 8) top = Math.max(8, y - h - gap);
+  el.style.left = left + "px";
+  el.style.top = top + "px";
+}
+
+function showTripDetailPopup(td, x, y) {
+  const tr = td.closest("tr[data-trip-id]");
+  const t = tr && trips.find(v => v.id === tr.dataset.tripId);
+  if (!t) return;
+  const el = getTripPopEl();
+  el.innerHTML = "";
+  const body = document.createElement("div");
+  body.className = "tripDetailPopupText";
+  body.textContent = t.raw || "(no trip details)";
+  const meta = document.createElement("div");
+  meta.className = "tripDetailPopupMeta";
+  meta.textContent = formatAddedAtFull(t.addedAt);
+  el.appendChild(body);
+  el.appendChild(meta);
+  el.style.display = "block";
+  _tripPopTd = td;
+  positionTripDetailPopup(x, y);
+}
+
+function initTripDetailHover() {
+  const list = document.getElementById("allTripsList");
+  if (!list) return;
+
+  list.addEventListener("mouseover", e => {
+    // No popup over the ▾ actions button/menu
+    if (e.target.closest(".tripActionWrap")) { hideTripDetailPopup(); return; }
+    const td = e.target.closest('td[data-col="details"]');
+    if (!td || td === _tripPopTd) return;
+    // Don't cover the text while the user is editing this cell
+    const ta = td.querySelector("textarea");
+    if (ta && document.activeElement === ta) return;
+    showTripDetailPopup(td, e.clientX, e.clientY);
+  });
+
+  list.addEventListener("mousemove", e => {
+    if (!_tripPopTd || _tripPopRaf) return;
+    const x = e.clientX, y = e.clientY;
+    _tripPopRaf = requestAnimationFrame(() => {
+      _tripPopRaf = 0;
+      if (_tripPopTd) positionTripDetailPopup(x, y);
+    });
+  });
+
+  list.addEventListener("mouseout", e => {
+    if (!_tripPopTd) return;
+    const to = e.relatedTarget;
+    if (to && _tripPopTd.contains(to)) return;
+    hideTripDetailPopup();
+  });
+
+  list.addEventListener("focusin", e => {
+    if (e.target.closest('td[data-col="details"]')) hideTripDetailPopup();
+  });
+
+  // Hide when the page scrolls, but not when the details box itself is scrolled
+  window.addEventListener("scroll", e => {
+    if (e.target && e.target.tagName === "TEXTAREA") return;
+    hideTripDetailPopup();
+  }, true);
+}
+
 // Final initialization
 saveData();
+initTripDetailHover();
 render();
 updateUndoRedoButtons();
 updateClocks();
