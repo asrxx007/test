@@ -209,7 +209,6 @@ textarea.patientInput.patientTextArea {
   font-size: 16px; font-weight: 800; text-align: center;
   cursor: pointer;
 }
-.driverNameBtn { touch-action: none; }
 .driverNameBtn:hover { background: #eef6ff; filter: none; }
 .driverNoteInput {
   width: 100%; height: 100%; min-height: 28px;
@@ -278,10 +277,7 @@ textarea.patientInput.patientTextArea {
 .driverColResizer:active, .driverRowResizer:active, .colResizer:active {
   background: #93c5fd;
 }
-.tripTable th, .driverTable th { cursor: grab; }
-.tripTable th.colDragging, .driverTable th.colDragging { cursor: grabbing; opacity: .7; }
-.tripTable th.colDropTarget, .driverTable th.colDropTarget { background: #dbeafe; }
-body.resizingCol, body.resizingRow, body.draggingCol { user-select: none; touch-action: none; }
+body.resizingCol, body.resizingRow { user-select: none; touch-action: none; }
 @media (pointer: coarse) {
   .driverColResizer, .colResizer { width: 22px; background: rgba(147,197,253,.35); }
   .driverRowResizer { height: 18px; background: rgba(147,197,253,.35); }
