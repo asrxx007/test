@@ -133,12 +133,9 @@ textarea.patientInput.patientTextArea {
   resize: none;
 }
 .notesTextArea::placeholder { color: #000000; font-weight: 400; }
-/* Bold only for AMB service trips */
-.tripTable tr.amb .notesTextArea,
-.tripTable tr.amb .notesTextArea::placeholder { font-weight: 800; }
 /* AMB trips only: different text color in the Notes column */
-.tripTable tr.amb .notesTextArea { color: #047857; }
-.tripTable tr.amb .notesTextArea::placeholder { color: #047857; }
+.tripTable tr.amb .notesTextArea { color: #780404; }
+.tripTable tr.amb .notesTextArea::placeholder { color: #ff0000; }
 .tripDetailsInput {
   height: 24px; max-height: 24px;
   resize: none; overflow: auto;
@@ -308,7 +305,7 @@ body.resizingCol, body.resizingRow { user-select: none; touch-action: none; }
 .tripTable td:last-child { overflow: visible; }
 .tripTable tr.tripMenuOpen { position: relative; z-index: 50; }
 /* Notes cell for trips going to/from a city other than Bakersfield */
-.tripTable td.outTownNotes { background: #faf6e1; }
+.tripTable td.outTownNotes { background: #f3fffa; }
 .colResizer {
   position: absolute; right: 0; top: 0; width: 8px; height: 100%;
   cursor: col-resize;

@@ -961,21 +961,37 @@ function getTripCities(raw) {
   return { pickupCity: pu, dropCity: du };
 }
 
+// Short display names for the City column / driver board (display only;
+// highlighting and "local" checks still use the full city names).
+const CITY_SHORT_NAMES = {
+  "bakersfield": "BK",
+  "los angeles": "LA",
+  "california city": "CA City"
+};
+function shortCity(name) {
+  const key = String(name || "").trim().toLowerCase();
+  return CITY_SHORT_NAMES[key] || name;
+}
+
 function detectTripRoute(raw) {
   const { pickupCity, dropCity } = getTripCities(raw);
   if (pickupCity && dropCity) {
-    return pickupCity.toLowerCase() === dropCity.toLowerCase() ? `${pickupCity} local` : `${pickupCity} to ${dropCity}`;
+    return pickupCity.toLowerCase() === dropCity.toLowerCase()
+      ? `${shortCity(pickupCity)} local`
+      : `${shortCity(pickupCity)} to ${shortCity(dropCity)}`;
   }
-  return pickupCity || dropCity || "";
+  return shortCity(pickupCity || dropCity || "");
 }
 
 function detectTripRouteByLeg(raw, leg) {
   const { pickupCity, dropCity } = getTripCities(raw);
   if (pickupCity && dropCity) {
-    if (pickupCity.toLowerCase() === dropCity.toLowerCase()) return `${pickupCity} local`;
-    return leg === "return" ? `${dropCity} --- ${pickupCity}` : `${pickupCity} --- ${dropCity}`;
+    if (pickupCity.toLowerCase() === dropCity.toLowerCase()) return `${shortCity(pickupCity)} local`;
+    return leg === "return"
+      ? `${shortCity(dropCity)} --- ${shortCity(pickupCity)}`
+      : `${shortCity(pickupCity)} --- ${shortCity(dropCity)}`;
   }
-  return pickupCity || dropCity || "";
+  return shortCity(pickupCity || dropCity || "");
 }
 
 function assignTripToDriver(driverName, tripId, leg) {
