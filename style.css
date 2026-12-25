@@ -532,3 +532,7 @@ body.resizingCol, body.resizingRow { user-select: none; }
   .importToolRow { display: grid; grid-template-columns: 1fr 1fr; }
   .importSearchInput { grid-column: 1 / -1; }
 }
+
+/* Return trip patient names (not Leg A) */
+.tripTable textarea.patientTextArea.returnName { color: #0057ff; }
+.driverTripRow:not(.statusDone):not(.statusCancelled) .driverPatientName.returnName { color: #0057ff; }

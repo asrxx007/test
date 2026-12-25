@@ -20,6 +20,8 @@ const DEFAULT_DRIVERS = [
   { name: "Nav", note: "" },
   { name: "Jashan", note: "" },
   { name: "Akash", note: "" },
+  { name: "Nav", note: "" },
+  { name: "Love", note: "" },
   { name: "xxx", note: "" },
   { name: "zzz", note: "" },
   { name: "Love", note: "" },
@@ -30,7 +32,6 @@ const DEFAULT_DRIVERS = [
   { name: "Gurjeet", note: "" },
   { name: "Inder", note: "" },
   { name: "Gurprit", note: "" },
-  { name: "Arvin", note: "" },
 ];
 
 /* Master driver list: saved in this browser, separate from the home page board */
@@ -234,6 +235,7 @@ function tripToFirestore(t) {
     passenger: t.passenger || "",
     service: t.service || "AMB",
     highlight: typeof t.highlight === "boolean" ? t.highlight : null,
+    isReturn: typeof t.isReturn === "boolean" ? t.isReturn : null,
     updatedAt: firebase.firestore.FieldValue.serverTimestamp()
   };
 }
@@ -253,6 +255,7 @@ function firestoreToTrip(id, data) {
     passenger: data.passenger || "",
     service: data.service || "AMB",
     highlight: typeof data.highlight === "boolean" ? data.highlight : null,
+    isReturn: typeof data.isReturn === "boolean" ? data.isReturn : null,
     editing: false
   };
 }
@@ -613,6 +616,7 @@ trips = trips.map(t => ({
   passenger: t.passenger || parsePassenger(t.raw || ""),
   service: t.service || detectService(t.raw || ""),
   highlight: typeof t.highlight === "boolean" ? t.highlight : null,
+  isReturn: typeof t.isReturn === "boolean" ? t.isReturn : null,
   editing: false
 }));
 
@@ -1537,6 +1541,40 @@ function setupPointerResize(handle, onMovePx, onEnd) {
   });
 }
 
+/* Trips that are a patient's 2nd, 3rd... ride (every one except the earliest, Leg A) */
+let _laterTripIds = new Set();
+
+function findLaterTrips() {
+  const seen = new Set();
+  const later = new Set();
+  [...trips]
+    .sort((a, b) => timeToMinutes(a.pickupTime) - timeToMinutes(b.pickupTime))
+    .forEach(t => {
+      const name = String(t.passenger || "").replace(/\s+/g, " ").trim().toLowerCase();
+      if (!name) return;
+      if (seen.has(name)) later.add(t.id);
+      else seen.add(name);
+    });
+  return later;
+}
+
+/** Manual choice wins, otherwise the patient's later trips count as return trips */
+function isReturnTrip(t) {
+  if (typeof t.isReturn === "boolean") return t.isReturn;
+  return _laterTripIds.has(t.id);
+}
+
+function toggleReturnTrip(id) {
+  const t = trips.find(x => x.id === id);
+  if (!t) return;
+  pushUndo();
+  t.isReturn = !isReturnTrip(t);
+  saveData();
+  cloudUpsertTrip(t);
+  closeTripActionMenus();
+  render();
+}
+
 function createAllTripRow(trip) {
   const tr = document.createElement("tr");
   tr.className = serviceClass(trip.service);
@@ -1559,7 +1597,7 @@ const isHighlighted = trip.highlight === true || (trip.highlight !== false && is
     <td data-col="status"><select class="statusSelect ${statusClass(trip.pickupStatus)}" title="Pick status" onchange="this.className='statusSelect '+statusClass(this.value);updateTripField('${trip.id}','pickupStatus',this.value)">${statusOptions(trip.pickupStatus)}</select></td>
     <td data-col="pickup">${timeSelectLazy(trip.pickupTime, "pickup", `updateTripField('${trip.id}','pickupTime',this.value)`)}</td>
     <td data-col="notes"${isHighlighted ? ' class="outTownNotes"' : ""}><textarea class="notesTextArea" rows="1" placeholder="${escapeHtml(displayNotes)}" title="${escapeHtml(trip.notes || displayNotes)}" onchange="updateTripField('${trip.id}','notes',this.value)">${escapeHtml(trip.notes || "")}</textarea></td>
-    <td data-col="name"><textarea class="patientInput patientTextArea" rows="1" onchange="updateTripField('${trip.id}','passenger',this.value)">${escapeHtml(trip.passenger)}</textarea></td>
+    <td data-col="name"><textarea class="patientInput patientTextArea${isReturnTrip(trip) ? " returnName" : ""}" rows="1" onchange="updateTripField('${trip.id}','passenger',this.value)">${escapeHtml(trip.passenger)}</textarea></td>
     <td data-col="details"><div class="tripDetailCell">
       <textarea class="tripDetailsInput editableTripDetails" rows="2" onchange="updateTripRaw('${trip.id}',this.value)">${escapeHtml(trip.raw)}</textarea>
       <span class="tripAddedAt" title="${escapeHtml(formatAddedAtFull(trip.addedAt))}">${escapeHtml(formatAddedAtShort(trip.addedAt))}</span>
@@ -1567,6 +1605,7 @@ const isHighlighted = trip.highlight === true || (trip.highlight !== false && is
         <button type="button" class="tripActionBtn" title="Trip actions" onclick="toggleTripActionMenu(event,'${trip.id}')">▾</button>
         <div id="tripActionMenu_${trip.id}" class="tripActionMenu">
           <button type="button" id="tripHighlightBtn_${trip.id}" class="tripActionHighlight" onclick="toggleTripHighlight('${trip.id}')">${isHighlighted ? "Unhighlight notes" : "Highlight notes"}</button>
+          <button type="button" class="tripActionReturn" onclick="toggleReturnTrip('${trip.id}')">${isReturnTrip(trip) ? "Unmark return trip" : "Mark as return trip"}</button>
           <button type="button" class="tripActionDelete" onclick="deleteTrip('${trip.id}')">Delete trip</button>
         </div>
       </div>
@@ -1614,7 +1653,7 @@ function driverColumnInner(driverName, tripIndex) {
       <div class="driverTripRow ${statusClass(r.status)}">
         <span class="driverTimeDisplay">${escapeHtml(formatTimeCompact(r.time))}</span>
         <div class="driverNameStatusWrap" title="${escapeHtml(route || "Click to change status")}">
-          <span class="driverPatientName">${escapeHtml(r.trip.passenger || "No name")}</span>
+          <span class="driverPatientName${r.kind === "return" || isReturnTrip(r.trip) ? " returnName" : ""}">${escapeHtml(r.trip.passenger || "No name")}</span>
           <select class="driverStatusNative" aria-label="Trip status"
             onchange="setDriverTripStatus('${r.trip.id}','${r.kind}',this.value)">
             ${statusOptionsWithRoute(r.status, route)}
@@ -1934,6 +1973,7 @@ function render() {
     document.getElementById("totalTrips").textContent = total;
     document.getElementById("doneCount").textContent = done;
     document.getElementById("cancelledCount").textContent = cancelled;
+    _laterTripIds = findLaterTrips();
     renderDrivers();
     renderAllTrips();
   });
