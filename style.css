@@ -524,3 +524,70 @@ body.resizingCol, body.resizingRow { user-select: none; touch-action: none; }
 /* Return trip patient names (not Leg A) */
 .tripTable textarea.patientTextArea.returnName { color: #0057ff; }
 .driverTripRow:not(.statusDone):not(.statusCancelled) .driverPatientName.returnName { color: #0057ff; }
+
+/* ---------- Phone layout: compact top bar, one card per trip ---------- */
+@media (max-width: 700px), (max-height: 500px) and (pointer: coarse) {
+  /* Top bar */
+  .top { flex-wrap: wrap; gap: 4px 8px; padding: 6px 8px; }
+  h2 { font-size: 17px; }
+  .searchWrap { order: 0; flex: 1 1 0; min-width: 0; }
+  .searchBox input { height: 34px; }
+  .topButtons { flex: 1 1 100%; gap: 4px; }
+  .summary, .timeRow { width: 100%; font-size: 12px; gap: 12px; }
+  .topButtons > button, .menuWrap > button { min-width: 44px; height: 32px; }
+  .loginUserWrap { margin-left: auto; }
+
+  /* Drivers: swipe sideways; no resize handles */
+  .driverColResizer, .driverRowResizer, .colResizer { display: none; }
+
+  /* Trip cards (!important beats the saved laptop column widths) */
+  .tripTableWrap { border: none; background: transparent; }
+  .tripTable, .tripTable tbody { display: block; width: 100% !important; min-width: 0; }
+  .tripTable colgroup, .tripTable thead { display: none; }
+  .tripTable tr {
+    display: grid; grid-template-columns: 1fr 1fr 1fr;
+    grid-template-areas:
+      "pickup status driver"
+      "name name name"
+      "notes notes notes"
+      "details details details";
+    margin-bottom: 8px; background: #fff;
+    border: 1px solid #cbd5e1; border-radius: 8px;
+  }
+  .tripTable td { display: block; height: auto; min-width: 0; border: none; border-bottom: 1px solid #eef2f7; }
+  .tripTable td[data-col="pickup"]  { grid-area: pickup; }
+  .tripTable td[data-col="status"]  { grid-area: status; }
+  .tripTable td[data-col="driver"]  { grid-area: driver; border-left: 1px solid #eef2f7; }
+  .tripTable td[data-col="name"]    { grid-area: name; }
+  .tripTable td[data-col="notes"]   { grid-area: notes; }
+  .tripTable td[data-col="details"] { grid-area: details; border-bottom: none; }
+  .tripTable { --trip-row-h: 38px; }
+  .tripTable .driverSelect, .tripTable .statusSelect { text-align: center; text-align-last: center; }
+  .tripTable .driverSelect:has(option[value=""]:checked) { background: #f1f5f9; }
+  .tripTable textarea.patientTextArea { text-align: left; padding-left: 10px; }
+  .tripTable .notesTextArea { padding-left: 10px; }
+  .tripDetailCell { padding-right: 30px; }
+  .tripDetailCell .tripDetailsInput { height: 72px; padding-left: 10px; font-size: 13px; }
+  .tripAddedAt { display: none; }
+  .tripActionBtn { width: 28px; height: 28px; }
+  .tripActionMenu { top: 30px; min-width: 170px; }
+  .tripActionMenu button { padding: 10px; font-size: 14px; }
+
+  /* The hover popup would cover the screen on tap */
+  .tripDetailPopup { display: none !important; }
+}
+@media (max-width: 700px), (max-height: 500px) and (pointer: coarse) {
+  /* Service colour stripe (the cell backgrounds hide the laptop shadow) */
+  .tripTable tr.wc, .tripTable tr.gur, .tripTable tr.bar, .tripTable tr.amb { box-shadow: none; border-left-width: 5px; }
+  .tripTable tr.wc  { border-left-color: #f59e0b; }
+  .tripTable tr.gur { border-left-color: #dc2626; }
+  .tripTable tr.bar { border-left-color: #7c3aed; }
+  .tripTable tr.amb { border-left-color: #1976d2; }
+  /* Label the empty driver box */
+  .tripTable td[data-col="driver"] { position: relative; }
+  .tripTable td[data-col="driver"]:has(option[value=""]:checked)::after {
+    content: "Driver ▾"; position: absolute; inset: 0; pointer-events: none;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 14px; color: #64748b;
+  }
+}
