@@ -20,11 +20,9 @@ const DEFAULT_DRIVERS = [
   { name: "Nav", note: "" },
   { name: "Jashan", note: "" },
   { name: "Akash", note: "" },
-  { name: "Nav", note: "" },
   { name: "Love", note: "" },
   { name: "xxx", note: "" },
   { name: "zzz", note: "" },
-  { name: "Love", note: "" },
   { name: "Gurdip", note: "" },
   { name: "Gagan", note: "" },
   { name: "Gurmindr", note: "" },
@@ -51,7 +49,7 @@ function loadMasterDrivers() {
     const saved = JSON.parse(localStorage.getItem(MASTER_KEY));
     if (Array.isArray(saved)) return saved;
   } catch (e) {}
-  return uniqueNames(DEFAULT_DRIVERS.map(d => d.name));
+  return DEFAULT_DRIVERS.map(d => d.name);
 }
 let masterDrivers = loadMasterDrivers();
 
@@ -60,60 +58,72 @@ function saveMasterDrivers() {
   try { localStorage.setItem(MASTER_KEY, JSON.stringify(masterDrivers)); } catch (e) {}
 }
 
-let TAB_ID = sessionStorage.getItem("dispatch_tab_id");
-if (!TAB_ID) {
-  TAB_ID = "tab_" + makeId();
-  sessionStorage.setItem("dispatch_tab_id", TAB_ID);
-}
-const STORE_PREFIX = "dispatch_" + TAB_ID + "_";
+const STORE_PREFIX = "dispatch_board_";
+const MAX_SAVED_HISTORIES = 30;
 
-function tabGet(key, fallback) {
+function storeGet(key, fallback) {
   try {
-    const saved = sessionStorage.getItem(STORE_PREFIX + key);
+    const saved = localStorage.getItem(STORE_PREFIX + key);
     return saved ? JSON.parse(saved) : fallback;
   } catch (e) {
     return fallback;
   }
 }
-function tabSet(key, value) {
-  sessionStorage.setItem(STORE_PREFIX + key, JSON.stringify(value));
-}
-function tabRemove(key) {
-  sessionStorage.removeItem(STORE_PREFIX + key);
+function storeSet(key, value) {
+  try {
+    localStorage.setItem(STORE_PREFIX + key, JSON.stringify(value));
+    return true;
+  } catch (e) {
+    console.error("Could not save " + key, e);
+    return false;
+  }
 }
 
-let trips = tabGet("trips", []);
-let drivers = tabGet("drivers", DEFAULT_DRIVERS);
-let histories = tabGet("history", []);
-let undoStack = tabGet("undo", []);
-let redoStack = tabGet("redo", []);
+/* One-time move of the old per-tab (sessionStorage) board into localStorage */
+(function migrateTabStorage() {
+  try {
+    const tab = sessionStorage.getItem("dispatch_tab_id");
+    if (!tab || localStorage.getItem(STORE_PREFIX + "trips") !== null) return;
+    ["trips", "drivers", "history", "trip_col_widths", "driver_col_widths", "driver_row_height"].forEach(key => {
+      const value = sessionStorage.getItem("dispatch_" + tab + "_" + key);
+      if (value !== null) localStorage.setItem(STORE_PREFIX + key, value);
+    });
+  } catch (e) {
+    console.error("migrate", e);
+  }
+})();
+
+let trips = storeGet("trips", []);
+let drivers = storeGet("drivers", DEFAULT_DRIVERS);
+let histories = storeGet("history", []);
+/* Undo/redo live in memory only: storing them filled up browser storage */
+let undoStack = [];
+let redoStack = [];
 let searchQuery = "";
 
 /* ========== FIREBASE CONFIG — paste your values from Firebase Console ========== */
 const firebaseConfig = {
   apiKey: "AIzaSyBdQj5Dof5JEjUpfuI4gZHNHyPgB2fJg1k",
   authDomain: "local-a401e.firebaseapp.com",
-  databaseURL: "https://local-a401e-default-rtdb.asia-southeast1.firebasedatabase.app",
   projectId: "local-a401e",
   storageBucket: "local-a401e.firebasestorage.app",
   messagingSenderId: "386465431517",
-  appId: "1:386465431517:web:04618c61855728d71c0034",
-  measurementId: "G-37P63T0TVH"
+  appId: "1:386465431517:web:04618c61855728d71c0034"
 };
 const BOARD_ID = "main";
 /* ============================================================================== */
 
 let _cloudReady = false;
-let _applyingRemote = false;
+let _session = 0;           // changes on every sign in / sign out
 let _tripsUnsub = null;
 let _driversUnsub = null;
 let auth = null;
 let db = null;
 let tripsCol = null;
 let driversCol = null;
-/** Snapshot of local board taken right before login listeners start */
-let _loginLocalBackup = null;
-let _loginMergeHandled = false;
+/* What the cloud currently holds (id -> JSON). Only differences are written. */
+const cloudTrips = new Map();
+const cloudDrivers = new Map();
 
 function initFirebase() {
   if (typeof firebase === "undefined") {
@@ -128,24 +138,18 @@ function initFirebase() {
     firebase.initializeApp(firebaseConfig);
     auth = firebase.auth();
     db = firebase.firestore();
+    // Keeps unsent changes if the page is closed while offline
+    db.enablePersistence({ synchronizeTabs: true }).catch(e => console.warn("offline cache off", e.code));
     tripsCol = db.collection("dispatch").doc(BOARD_ID).collection("trips");
     driversCol = db.collection("dispatch").doc(BOARD_ID).collection("drivers");
-    auth.onAuthStateChanged(async user => {
+    auth.onAuthStateChanged(user => {
+      _session++;
+      _cloudReady = false;
+      stopRealtimeListeners();
       if (user) {
-        // Keep a copy of whatever the user built offline before cloud overwrites it
-        _loginLocalBackup = {
-          trips: JSON.parse(JSON.stringify(trips)),
-          drivers: JSON.parse(JSON.stringify(drivers))
-        };
-        _loginMergeHandled = false;
-        _cloudReady = true;
-        setAuthUi(true, "Live", user.email || user.uid);
-        startRealtimeListeners();
+        setAuthUi(true, "Loading cloud board…", user.email || user.uid);
+        connectCloud(_session);
       } else {
-        _cloudReady = false;
-        _loginLocalBackup = null;
-        _loginMergeHandled = false;
-        stopRealtimeListeners();
         setAuthUi(false, "Signed out");
       }
     });
@@ -160,7 +164,6 @@ function setAuthUi(signedIn, statusText, email) {
   const userEl = document.getElementById("authUser");
   const form = document.getElementById("authLoginForm");
   const logoutBtn = document.getElementById("authLogoutBtn");
-  const uploadBtn = document.getElementById("authUploadBtn");
   const loginBtn = document.getElementById("loginUserBtn");
   if (status) {
     status.textContent = statusText || "";
@@ -169,7 +172,6 @@ function setAuthUi(signedIn, statusText, email) {
   if (userEl) userEl.textContent = email ? email : "";
   if (form) form.style.display = signedIn ? "none" : "flex";
   if (logoutBtn) logoutBtn.style.display = signedIn ? "block" : "none";
-  if (uploadBtn) uploadBtn.style.display = signedIn ? "block" : "none";
   if (loginBtn) {
     loginBtn.textContent = signedIn ? (email ? email.split("@")[0] : "Signed in") : "👤";
     loginBtn.classList.toggle("loggedIn", !!signedIn);
@@ -221,7 +223,7 @@ function formatAddedAtFull(ms) {
   });
 }
 
-function tripToFirestore(t) {
+function tripToData(t) {
   return {
     addedAt: t.addedAt || null,
     raw: t.raw || "",
@@ -235,361 +237,189 @@ function tripToFirestore(t) {
     passenger: t.passenger || "",
     service: t.service || "AMB",
     highlight: typeof t.highlight === "boolean" ? t.highlight : null,
-    isReturn: typeof t.isReturn === "boolean" ? t.isReturn : null,
-    updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+    isReturn: typeof t.isReturn === "boolean" ? t.isReturn : null
   };
 }
 
-function firestoreToTrip(id, data) {
-  return {
-    id,
-    addedAt: typeof data.addedAt === "number" ? data.addedAt : null,
-    raw: data.raw || "",
-    pickupTime: data.pickupTime || "ASAP",
-    pickupStatus: data.pickupStatus || "UNASSIGNED",
-    pickupDriver: data.pickupDriver || "",
-    returnDriver: data.returnDriver || "",
-    returnTime: data.returnTime || "R/T",
-    returnStatus: data.returnStatus || "UNASSIGNED",
-    notes: data.notes || "",
-    passenger: data.passenger || "",
-    service: data.service || "AMB",
-    highlight: typeof data.highlight === "boolean" ? data.highlight : null,
-    isReturn: typeof data.isReturn === "boolean" ? data.isReturn : null,
-    editing: false
-  };
+function dataToTrip(id, data) {
+  return { id, ...tripToData({ ...data, addedAt: typeof data.addedAt === "number" ? data.addedAt : null }) };
 }
 
-function driverToFirestore(d, sortOrder) {
-  return {
-    name: d.name || "Driver",
-    note: d.note || "",
-    sortOrder: typeof sortOrder === "number" ? sortOrder : (d.sortOrder || 0)
-  };
+function driverToData(d, sortOrder) {
+  return { name: d.name || "Driver", note: d.note || "", sortOrder };
 }
 
-function firestoreToDriver(id, data) {
-  return {
-    id,
-    name: data.name || "Driver",
-    note: data.note || "",
-    sortOrder: data.sortOrder || 0
-  };
+const tripSig = t => JSON.stringify(tripToData(t));
+const driverSig = (d, sortOrder) => JSON.stringify(driverToData(d, sortOrder));
+
+function cloudCollection(name) {
+  return db.collection("dispatch").doc(BOARD_ID).collection(name);
 }
 
-async function cloudUpsertTrip(t) {
-  if (!_cloudReady || _applyingRemote || !tripsCol || !t) return;
-  try {
-    await tripsCol.doc(t.id).set(tripToFirestore(t), { merge: true });
-  } catch (e) {
-    console.error("cloudUpsertTrip", e);
-  }
-}
+/** Write only what differs between this board and the cloud, in batches */
+function pushCloud() {
+  if (!_cloudReady) return;
+  const ops = [];
 
-async function cloudDeleteTrip(id) {
-  if (!_cloudReady || _applyingRemote || !tripsCol) return;
-  try {
-    await tripsCol.doc(id).delete();
-  } catch (e) {
-    console.error("cloudDeleteTrip", e);
-  }
-}
-
-async function cloudUpsertDriver(d, sortOrder) {
-  if (!_cloudReady || _applyingRemote || !driversCol || !d) return;
-  try {
-    await driversCol.doc(d.id).set(driverToFirestore(d, sortOrder), { merge: true });
-  } catch (e) {
-    console.error("cloudUpsertDriver", e);
-  }
-}
-
-async function cloudDeleteDriver(id) {
-  if (!_cloudReady || _applyingRemote || !driversCol) return;
-  try {
-    await driversCol.doc(id).delete();
-  } catch (e) {
-    console.error("cloudDeleteDriver", e);
-  }
-}
-
-async function cloudClearAllTrips() {
-  if (!_cloudReady || !tripsCol) return;
-  const snap = await tripsCol.get();
-  const batch = db.batch();
-  snap.docs.forEach(doc => batch.delete(doc.ref));
-  await batch.commit();
-}
-
-async function cloudReplaceAllDrivers(list) {
-  if (!_cloudReady || !driversCol) return;
-  const snap = await driversCol.get();
-  const batch = db.batch();
-  snap.docs.forEach(doc => batch.delete(doc.ref));
-  list.forEach((d, i) => {
-    batch.set(driversCol.doc(d.id), driverToFirestore(d, i));
-  });
-  await batch.commit();
-}
-
-async function uploadBoardToCloudSilent(tripList, driverList) {
-  if (!_cloudReady || !tripsCol || !driversCol) return;
-  const batchSize = 400;
-  const list = tripList || trips;
-  const dList = driverList || drivers;
-  for (let i = 0; i < list.length; i += batchSize) {
-    const batch = db.batch();
-    list.slice(i, i + batchSize).forEach(t => {
-      batch.set(tripsCol.doc(t.id), tripToFirestore(t), { merge: true });
+  function diff(name, items, known, sigOf, dataOf) {
+    const col = cloudCollection(name);
+    const ids = new Set();
+    items.forEach((item, i) => {
+      ids.add(item.id);
+      const sig = sigOf(item, i);
+      if (known.get(item.id) === sig) return;
+      known.set(item.id, sig);
+      ops.push({ known, id: item.id, run: b => b.set(col.doc(item.id), dataOf(item, i), { merge: true }) });
     });
-    await batch.commit();
+    for (const id of [...known.keys()]) {
+      if (ids.has(id)) continue;
+      known.delete(id);
+      ops.push({ known, id, run: b => b.delete(col.doc(id)) });
+    }
   }
-  // Replace drivers fully so order matches local
-  const snap = await driversCol.get();
-  const batch = db.batch();
-  snap.docs.forEach(doc => batch.delete(doc.ref));
-  dList.forEach((d, i) => {
-    batch.set(driversCol.doc(d.id), driverToFirestore(d, i));
+
+  diff("trips", trips, cloudTrips, tripSig,
+    t => ({ ...tripToData(t), updatedAt: firebase.firestore.FieldValue.serverTimestamp() }));
+  diff("drivers", drivers, cloudDrivers, driverSig, driverToData);
+
+  for (let i = 0; i < ops.length; i += 400) {
+    const chunk = ops.slice(i, i + 400);
+    const batch = db.batch();
+    chunk.forEach(op => op.run(batch));
+    batch.commit().catch(e => {
+      console.error("cloud save", e);
+      setAuthUi(true, "Cloud save failed: " + e.code, auth.currentUser && auth.currentUser.email);
+    });
+  }
+}
+
+/** Apply someone else's change to undo/redo too, so Undo only reverts your own work */
+function patchStacks(key, id, item) {
+  [...undoStack, ...redoStack].forEach(state => {
+    const i = state[key].findIndex(x => x.id === id);
+    if (!item) { if (i >= 0) state[key].splice(i, 1); }
+    else if (i >= 0) state[key][i] = { ...item };
+    else state[key].push({ ...item });
   });
-  await batch.commit();
 }
 
-async function uploadLocalBoardToCloud() {
-  if (!_cloudReady) {
-    alert("Sign in first");
-    return;
-  }
-  if (!confirm("Upload this browser's current trips and drivers to Firebase?\nThis overwrites matching IDs in the cloud board.")) return;
-  try {
-    await uploadBoardToCloudSilent(trips, drivers);
-    alert("Uploaded " + trips.length + " trips and " + drivers.length + " drivers.");
-  } catch (e) {
-    console.error(e);
-    alert("Upload failed: " + e.message);
-  }
+function applyTripChanges(snap) {
+  let changed = false;
+  snap.docChanges().forEach(ch => {
+    const id = ch.doc.id;
+    const i = trips.findIndex(t => t.id === id);
+    if (ch.type === "removed") {
+      if (!cloudTrips.has(id)) return;            // our own delete
+      cloudTrips.delete(id);
+      if (i >= 0) trips.splice(i, 1);
+      patchStacks("trips", id, null);
+    } else {
+      const next = dataToTrip(id, ch.doc.data());
+      const sig = tripSig(next);
+      if (cloudTrips.get(id) === sig) return;     // our own change coming back
+      cloudTrips.set(id, sig);
+      if (i >= 0) trips[i] = next; else trips.push(next);
+      patchStacks("trips", id, next);
+    }
+    changed = true;
+  });
+  if (changed) { persistLocal(); render(); }
 }
 
-/**
- * Save a snapshot of a board into the History list without any prompts
- * or file downloads. Used to guarantee that a device's local work is
- * never silently lost when a login merge decision discards it.
- */
-function backupLocalBoard(localTrips, localDrivers) {
+function applyDriverChanges(snap) {
+  let changed = false;
+  const order = new Map(drivers.map((d, i) => [d.id, i]));
+  snap.docChanges().forEach(ch => {
+    const id = ch.doc.id;
+    const i = drivers.findIndex(d => d.id === id);
+    if (ch.type === "removed") {
+      if (!cloudDrivers.has(id)) return;
+      cloudDrivers.delete(id);
+      if (i >= 0) drivers.splice(i, 1);
+      patchStacks("drivers", id, null);
+    } else {
+      const data = ch.doc.data();
+      const next = normalizeDriver({ ...data, id });
+      const sig = driverSig(next, data.sortOrder || 0);
+      if (cloudDrivers.get(id) === sig) return;
+      cloudDrivers.set(id, sig);
+      order.set(id, data.sortOrder || 0);
+      if (i >= 0) drivers[i] = next; else drivers.push(next);
+      patchStacks("drivers", id, next);
+    }
+    changed = true;
+  });
+  if (!changed) return;
+  drivers.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
+  persistLocal();
+  render();
+}
+
+/** Keep a History copy of trips that exist only on this device before cloud replaces them */
+function backupUnsyncedTrips(cloudIds) {
+  if (!trips.some(t => !cloudIds.has(t.id))) return;
+  const label = "Auto-backup (before cloud load)";
   histories.unshift({
     id: makeId(),
-    savedAt: "Auto-backup (before cloud sign-in) — " + new Date().toLocaleString("en-IN", { hour12: true }),
-    trips: JSON.parse(JSON.stringify(localTrips)),
-    drivers: JSON.parse(JSON.stringify(localDrivers))
+    savedAt: label + " — " + new Date().toLocaleString("en-IN", { hour12: true }),
+    trips: JSON.parse(JSON.stringify(trips)),
+    drivers: JSON.parse(JSON.stringify(drivers))
   });
-  if (histories.length > MAX_SAVED_HISTORIES) histories.length = MAX_SAVED_HISTORIES;
-  saveData();
+  let autoCount = 0;   // keep only the 3 newest auto-backups
+  histories = histories
+    .filter(h => !String(h.savedAt).startsWith(label) || ++autoCount <= 3)
+    .slice(0, MAX_SAVED_HISTORIES);
 }
 
-function formatMergeCounts(tripsList, driversList) {
-  return `${tripsList.length} trip${tripsList.length === 1 ? "" : "s"}, ${driversList.length} driver${driversList.length === 1 ? "" : "s"}`;
-}
+/** The cloud is the main copy. This device uploads only if the cloud is completely empty. */
+async function connectCloud(session) {
+  const email = auth.currentUser && auth.currentUser.email;
+  try {
+    const [tripSnap, driverSnap] = await Promise.all([
+      cloudCollection("trips").get({ source: "server" }),
+      cloudCollection("drivers").get({ source: "server" })
+    ]);
+    if (session !== _session) return;
+    cloudTrips.clear();
+    cloudDrivers.clear();
 
-/**
- * Shows the loginMergeModal and resolves to true if the user picked
- * "keep local", false if they picked "use cloud". Unlike window.confirm()
- * this doesn't block the page, can't be dismissed accidentally with Esc/
- * Enter, and clearly labels each button instead of relying on OK/Cancel.
- */
-function openLoginMergeModal(localTrips, localDrivers, cloudTrips, cloudDrivers) {
-  return new Promise(resolve => {
-    const modal = document.getElementById("loginMergeModal");
-    const body = document.getElementById("loginMergeBody");
-    const keepBtn = document.getElementById("loginMergeKeepLocal");
-    const cloudBtn = document.getElementById("loginMergeUseCloud");
-
-    body.innerHTML = `
-      <p>This device has board data that hasn't been synced yet, and the cloud board already has data too.</p>
-      <p><b>This device:</b> ${formatMergeCounts(localTrips, localDrivers)}</p>
-      <p><b>Cloud:</b> ${formatMergeCounts(cloudTrips, cloudDrivers)}</p>
-      <p>Which one should this device use from now on?</p>
-    `;
-
-    function cleanup(result) {
-      keepBtn.onclick = null;
-      cloudBtn.onclick = null;
-      modal.style.display = "none";
-      resolve(result);
+    if (tripSnap.size || driverSnap.size) {
+      backupUnsyncedTrips(new Set(tripSnap.docs.map(d => d.id)));
+      trips = tripSnap.docs.map(doc => dataToTrip(doc.id, doc.data()));
+      trips.forEach(t => cloudTrips.set(t.id, tripSig(t)));
+      const rows = driverSnap.docs
+        .map(doc => ({ id: doc.id, ...doc.data() }))
+        .sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0));
+      rows.forEach(d => cloudDrivers.set(d.id, driverSig(d, d.sortOrder || 0)));
+      drivers = uniqueDrivers(rows.map(normalizeDriver));
+      undoStack = [];
+      redoStack = [];
+      updateUndoRedoButtons();
     }
 
-    keepBtn.onclick = () => cleanup(true);
-    cloudBtn.onclick = () => cleanup(false);
-    modal.style.display = "flex";
-  });
-}
-
-/**
- * After login, cloud snapshot would wipe offline work.
- * Decide: keep local (upload) vs use cloud.
- * Returns true if local was kept (caller should skip applying this remote snap).
- */
-async function handleLoginLocalVsCloud(cloudTrips, cloudDrivers) {
-  if (_loginMergeHandled || !_loginLocalBackup) return false;
-  _loginMergeHandled = true;
-
-  const localTrips = _loginLocalBackup.trips || [];
-  const localDrivers = _loginLocalBackup.drivers || [];
-  const hasLocalTrips = localTrips.length > 0;
-  const hasCloudTrips = cloudTrips.length > 0;
-
-  // Nothing local → just use cloud
-  if (!hasLocalTrips && localDrivers.length === 0) {
-    _loginLocalBackup = null;
-    return false;
-  }
-
-  // Local work exists, cloud empty → no ambiguity, keep local and push up
-  if (hasLocalTrips && !hasCloudTrips) {
-    trips = localTrips.map(t => ({ ...t }));
-    drivers = localDrivers.map(normalizeDriver);
-    saveData();
+    _cloudReady = true;
+    persistLocal();
+    pushCloud();          // first-time upload, or removal of duplicate drivers
     render();
-    try {
-      await uploadBoardToCloudSilent(trips, drivers);
-      setAuthUi(true, "Live (local uploaded)", auth && auth.currentUser && (auth.currentUser.email || auth.currentUser.uid));
-    } catch (e) {
-      console.error(e);
-      alert("Kept your local data, but upload failed: " + e.message + "\nUse “Upload local → cloud” when ready.");
-    }
-    _loginLocalBackup = null;
-    return true;
+    _tripsUnsub = cloudCollection("trips").onSnapshot(applyTripChanges, syncError);
+    _driversUnsub = cloudCollection("drivers").onSnapshot(applyDriverChanges, syncError);
+    setAuthUi(true, "Live", email);
+  } catch (e) {
+    console.error("cloud load", e);
+    if (session !== _session) return;
+    setAuthUi(true, "Cloud not reached, retrying…", email);
+    setTimeout(() => { if (session === _session) connectCloud(session); }, 5000);
   }
+}
 
-  // Both sides have data → this is a real conflict. Back up this device's
-  // board BEFORE asking, so picking "Use cloud" can never lose it.
-  if (hasLocalTrips && hasCloudTrips) {
-    backupLocalBoard(localTrips, localDrivers);
-
-    const keepLocal = await openLoginMergeModal(localTrips, localDrivers, cloudTrips, cloudDrivers);
-    if (keepLocal) {
-      trips = localTrips.map(t => ({ ...t }));
-      drivers = localDrivers.map(normalizeDriver);
-      saveData();
-      render();
-      try {
-        await uploadBoardToCloudSilent(trips, drivers);
-        setAuthUi(true, "Live (local uploaded)", auth && auth.currentUser && (auth.currentUser.email || auth.currentUser.uid));
-      } catch (e) {
-        console.error(e);
-        alert("Kept your local data, but upload failed: " + e.message);
-      }
-      _loginLocalBackup = null;
-      return true;
-    }
-    // User chose cloud — this device's board was already saved to History above.
-    alert("This device's board was saved to History before switching to the cloud board.");
-  }
-
-  _loginLocalBackup = null;
-  return false;
+function syncError(e) {
+  console.error("sync", e);
+  setAuthUi(true, "Sync error: " + e.code, auth.currentUser && auth.currentUser.email);
 }
 
 function stopRealtimeListeners() {
   if (_tripsUnsub) { _tripsUnsub(); _tripsUnsub = null; }
   if (_driversUnsub) { _driversUnsub(); _driversUnsub = null; }
-}
-
-function startRealtimeListeners() {
-  stopRealtimeListeners();
-  if (!tripsCol || !driversCol) return;
-
-  let pendingTripsSnap = null;
-  let pendingDriversSnap = null;
-  let tripsReady = false;
-  let driversReady = false;
-
-  async function tryResolveLoginMerge() {
-    if (_loginMergeHandled || !tripsReady || !driversReady) return;
-    const cloudTrips = pendingTripsSnap.docs.map(doc => firestoreToTrip(doc.id, doc.data()));
-    const cloudDrivers = pendingDriversSnap.docs.map(doc => firestoreToDriver(doc.id, doc.data()));
-    const keptLocal = await handleLoginLocalVsCloud(cloudTrips, cloudDrivers);
-    if (keptLocal) {
-      // Local already restored + uploaded; later snapshots apply normally
-      return;
-    }
-    // Apply cloud to local
-    _applyingRemote = true;
-    trips = cloudTrips;
-    if (cloudDrivers.length) {
-      drivers = cloudDrivers;
-    }
-    saveData();
-    render();
-    _applyingRemote = false;
-  }
-
-  _tripsUnsub = tripsCol.onSnapshot(snap => {
-    if (!_loginMergeHandled && _loginLocalBackup) {
-      pendingTripsSnap = snap;
-      tripsReady = true;
-      tryResolveLoginMerge();
-      return;
-    }
-    const changes = typeof snap.docChanges === "function" ? snap.docChanges() : null;
-    const onlyStatusMods = changes && changes.length && changes.every(ch => {
-      if (ch.type !== "modified") return false;
-      const local = trips.find(x => x.id === ch.doc.id);
-      if (!local) return false;
-      const next = firestoreToTrip(ch.doc.id, ch.doc.data());
-      return local.raw === next.raw
-        && local.pickupDriver === next.pickupDriver
-        && local.returnDriver === next.returnDriver
-        && local.pickupTime === next.pickupTime
-        && local.returnTime === next.returnTime
-        && local.passenger === next.passenger
-        && (local.pickupStatus !== next.pickupStatus || local.returnStatus !== next.returnStatus);
-    });
-    _applyingRemote = true;
-    if (onlyStatusMods) {
-      changes.forEach(ch => {
-        const next = firestoreToTrip(ch.doc.id, ch.doc.data());
-        const local = trips.find(x => x.id === ch.doc.id);
-        if (!local) return;
-        const oldPickupStatus = local.pickupStatus;
-        const oldReturnStatus = local.returnStatus;
-        const pickupChanged = local.pickupStatus !== next.pickupStatus;
-        const returnChanged = local.returnStatus !== next.returnStatus;
-        local.pickupStatus = next.pickupStatus;
-        local.returnStatus = next.returnStatus;
-        invalidateTripSearch(local);
-        if (pickupChanged) patchStatusUI(local, "pickupStatus", oldPickupStatus);
-        if (returnChanged) patchStatusUI(local, "returnStatus", oldReturnStatus);
-      });
-      saveData();
-    } else {
-      trips = snap.docs.map(doc => firestoreToTrip(doc.id, doc.data()));
-      saveData();
-      render();
-    }
-    _applyingRemote = false;
-  }, err => {
-    console.error("trips listener", err);
-    setAuthUi(true, "Trips sync error", auth && auth.currentUser && auth.currentUser.email);
-  });
-
-  _driversUnsub = driversCol.orderBy("sortOrder").onSnapshot(snap => {
-    if (!_loginMergeHandled && _loginLocalBackup) {
-      pendingDriversSnap = snap;
-      driversReady = true;
-      tryResolveLoginMerge();
-      return;
-    }
-    _applyingRemote = true;
-    const list = snap.docs.map(doc => firestoreToDriver(doc.id, doc.data()));
-    if (list.length) {
-      drivers = list;
-    }
-    // Empty cloud list: keep whatever is on this device
-    saveData();
-    render();
-    _applyingRemote = false;
-  }, err => {
-    console.error("drivers listener", err);
-  });
 }
 
 function normalizeDriver(d) {
@@ -600,7 +430,18 @@ function normalizeDriver(d) {
   };
 }
 
-drivers = drivers.map(normalizeDriver);
+/** One column per name: trips are linked to drivers by name */
+function uniqueDrivers(list) {
+  const seen = new Set();
+  return list.filter(d => {
+    const key = d.name.toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+drivers = uniqueDrivers(drivers.map(normalizeDriver));
 
 trips = trips.map(t => ({
   id: t.id || makeId(),
@@ -616,36 +457,47 @@ trips = trips.map(t => ({
   passenger: t.passenger || parsePassenger(t.raw || ""),
   service: t.service || detectService(t.raw || ""),
   highlight: typeof t.highlight === "boolean" ? t.highlight : null,
-  isReturn: typeof t.isReturn === "boolean" ? t.isReturn : null,
-  editing: false
+  isReturn: typeof t.isReturn === "boolean" ? t.isReturn : null
 }));
 
-let _persistRaf = 0;
-function saveData() {
-  if (_persistRaf) return;
-  _persistRaf = requestAnimationFrame(() => {
-    _persistRaf = 0;
-    tabSet("trips", trips);
-    tabSet("drivers", drivers);
-    tabSet("history", histories);
-    tabSet("undo", undoStack.slice(-40));
-    tabSet("redo", redoStack.slice(-40));
-  });
+function persistLocal() {
+  storeSet("trips", trips);
+  storeSet("drivers", drivers);
+  // If storage is full, drop the oldest saved histories until it fits
+  while (!storeSet("history", histories) && histories.length > 1) histories.pop();
 }
+
+let _saveTimer = 0;
+function flushSave() {
+  if (!_saveTimer) return;
+  clearTimeout(_saveTimer);
+  _saveTimer = 0;
+  persistLocal();
+  pushCloud();
+}
+/** Every change goes through here: saved on this device and sent to the cloud */
+function saveData() {
+  if (!_saveTimer) _saveTimer = setTimeout(flushSave, 50);
+}
+window.addEventListener("pagehide", flushSave);
+
+/* Another tab changed the saved board */
+window.addEventListener("storage", e => {
+  if (!e.key || !e.key.startsWith(STORE_PREFIX)) return;
+  histories = storeGet("history", histories);
+  if (auth && auth.currentUser) return;   // signed in: the cloud keeps tabs in step
+  trips = storeGet("trips", trips);
+  drivers = storeGet("drivers", drivers);
+  undoStack = [];
+  redoStack = [];
+  updateUndoRedoButtons();
+  render();
+});
 
 function snapshotState() {
   return {
     trips: JSON.parse(JSON.stringify(trips)),
     drivers: JSON.parse(JSON.stringify(drivers)),
-    // PERF FIX: `histories` can hold many full saved boards (unbounded, see
-    // saveHistory()). Deep-cloning it on every single status change / driver
-    // assignment (pushUndo runs before almost every action) was the main
-    // cause of the app slowing down the longer a board had been in use.
-    // Saved-history entries are never mutated in place after creation —
-    // only added/removed — so a shallow copy of the array is enough to
-    // make undo/redo of "Save History" / "Delete History" work correctly,
-    // without re-serializing every trip inside every saved snapshot.
-    histories: histories.slice(),
     masterDrivers: masterDrivers.slice()
   };
 }
@@ -654,18 +506,14 @@ function pushUndo() {
   undoStack.push(snapshotState());
   if (undoStack.length > 40) undoStack.shift();
   redoStack = [];
-  saveData();
   updateUndoRedoButtons();
 }
 
 function restoreState(state) {
-  trips = (state.trips || []).map(t => ({ ...t, editing: false }));
-  drivers = (state.drivers || DEFAULT_DRIVERS).map(normalizeDriver);
-  histories = state.histories || histories;
-  if (state.masterDrivers) {
-    masterDrivers = state.masterDrivers.slice();
-    saveMasterDrivers();
-  }
+  trips = state.trips.map(t => ({ ...t }));
+  drivers = state.drivers.map(normalizeDriver);
+  masterDrivers = state.masterDrivers.slice();
+  saveMasterDrivers();
 }
 
 /**
@@ -945,8 +793,7 @@ function parseTrip(raw, pickupDriver = "", returnDriver = "", pickupTime = "", r
     notes: parseNotes(raw),
     passenger: parsePassenger(raw),
     service: detectService(" " + text + " "),
-    highlight: null,
-    editing: false
+    highlight: null
   };
 }
 
@@ -1040,7 +887,6 @@ function assignTripToDriver(driverName, tripId, leg) {
   }
   invalidateTripSearch(t);
   saveData();
-  cloudUpsertTrip(t);
   closeModal("assignDriverModal");
   // PERF FIX: patch instead of a full render() of the whole board.
   patchDriverAssignmentUI(oldDriver, driverName);
@@ -1161,12 +1007,11 @@ function setDriverTripStatus(id, leg, status) {
   t[field] = status;
   invalidateTripSearch(t);
   saveData();
-  cloudUpsertTrip(t);
   patchStatusUI(t, field, oldValue);
 }
 
-function getSavedDriverRowHeight() { return tabGet("driver_row_height", 120); }
-function saveDriverRowHeight(h) { tabSet("driver_row_height", Math.round(h)); }
+function getSavedDriverRowHeight() { return storeGet("driver_row_height", 120); }
+function saveDriverRowHeight(h) { storeSet("driver_row_height", Math.round(h)); }
 
 const STATUS_OPTS_LIST = [
   ["ASSIGNED", "Assigned"],
@@ -1272,7 +1117,6 @@ function addTripFromModal() {
   pushUndo();
   trips.push(trip);
   saveData();
-  cloudUpsertTrip(trip);
   closeModal("addTripModal");
   render();
 }
@@ -1332,7 +1176,6 @@ function updateTripField(id, field, value, renderNow = true) {
   t[field] = value;
   invalidateTripSearch(t);
   saveData();
-  cloudUpsertTrip(t);
   if (!renderNow) return;
   if (field === "pickupStatus" || field === "returnStatus") {
     patchStatusUI(t, field, oldValue);
@@ -1350,16 +1193,9 @@ function updatePickupDriver(id, value) {
   if (!t.pickupStatus) t.pickupStatus = "UNASSIGNED";
   invalidateTripSearch(t);
   saveData();
-  cloudUpsertTrip(t);
   // PERF FIX: patch the two affected driver columns + counts instead of a
   // full render() of the whole board.
   patchDriverAssignmentUI(oldDriver, value);
-}
-
-function saveEditOnEnter(e, id) {
-  if (e.key === "Enter" && !e.shiftKey) {
-    e.preventDefault();
-  }
 }
 
 function updateTripRaw(id, value) {
@@ -1373,7 +1209,6 @@ function updateTripRaw(id, value) {
   t.notes = t.notes || parsed.notes;
   invalidateTripSearch(t);
   saveData();
-  cloudUpsertTrip(t);
   render();
 }
 
@@ -1382,7 +1217,6 @@ function deleteTrip(id) {
   pushUndo();
   trips = trips.filter(t => t.id !== id);
   saveData();
-  cloudDeleteTrip(id);
   closeTripActionMenus();
   render();
 }
@@ -1401,7 +1235,6 @@ function toggleTripHighlight(id) {
   pushUndo();
   t.highlight = !isTripNotesHighlighted(t);
   saveData();
-  cloudUpsertTrip(t);
   const tr = document.querySelector(`#allTripsList tr[data-trip-id="${id}"]`);
   if (tr) {
     const td = tr.querySelector('td[data-col="notes"]');
@@ -1432,22 +1265,12 @@ function toggleTripActionMenu(e, id) {
 }
 
 
-const TRIP_COL_DEFAULT = ["driver", "status", "pickup", "name", "notes", "details"];
 const TRIP_COL_WIDTH_DEFAULT = { driver: 90, status: 60, pickup: 85, notes: 100, name: 100, details: 720 };
 
-function getTripColOrder() {
-  return TRIP_COL_DEFAULT.slice();
-}
-
 function getTripColWidthsMap() {
-  const raw = tabGet("trip_col_widths", null);
+  const raw = storeGet("trip_col_widths", null);
   if (raw && !Array.isArray(raw) && typeof raw === "object") return { ...TRIP_COL_WIDTH_DEFAULT, ...raw };
-  const map = { ...TRIP_COL_WIDTH_DEFAULT };
-  if (Array.isArray(raw)) {
-    const order = getTripColOrder();
-    order.forEach((k, i) => { if (raw[i]) map[k] = raw[i]; });
-  }
-  return map;
+  return { ...TRIP_COL_WIDTH_DEFAULT };
 }
 function saveTripColWidthsFromTable(table) {
   const map = getTripColWidthsMap();
@@ -1456,15 +1279,7 @@ function saveTripColWidthsFromTable(table) {
     if (!k) return;
     map[k] = Math.round(parseFloat(col.style.width) || col.getBoundingClientRect().width);
   });
-  tabSet("trip_col_widths", map);
-}
-
-function applyTripColOrderToRow(tr) {
-  const order = getTripColOrder();
-  order.forEach(k => {
-    const td = tr.querySelector(`td[data-col="${k}"]`);
-    if (td) tr.appendChild(td);
-  });
+  storeSet("trip_col_widths", map);
 }
 
 // Fix the table width to the sum of its columns so the browser never
@@ -1481,40 +1296,19 @@ function setTripTableWidth(table) {
 function applyTripColumnLayout() {
   const table = document.getElementById("tripTable");
   if (!table) return;
-  const order = getTripColOrder();
   const widths = getTripColWidthsMap();
-  const headRow = table.querySelector("thead tr");
-  const colgroup = table.querySelector("colgroup");
-  if (headRow) {
-    order.forEach(k => {
-      const th = headRow.querySelector(`th[data-col="${k}"]`);
-      if (th) headRow.appendChild(th);
-    });
-  }
-  if (colgroup) {
-    order.forEach(k => {
-      let col = colgroup.querySelector(`col[data-col="${k}"]`);
-      if (!col) {
-        col = document.createElement("col");
-        col.dataset.col = k;
-      }
-      col.style.width = (widths[k] || TRIP_COL_WIDTH_DEFAULT[k] || 100) + "px";
-      colgroup.appendChild(col);
-    });
-  }
-  table.querySelectorAll("tbody tr").forEach(applyTripColOrderToRow);
+  table.querySelectorAll("colgroup col").forEach(col => {
+    col.style.width = widths[col.dataset.col] + "px";
+  });
   setTripTableWidth(table);
 }
 
-function displayedDrivers() {
-  return drivers.slice();
-}
 function getDriverWidthMap() {
-  const raw = tabGet("driver_col_widths", {});
+  const raw = storeGet("driver_col_widths", {});
   if (raw && !Array.isArray(raw) && typeof raw === "object") return { ...raw };
   const map = {};
   if (Array.isArray(raw)) {
-    displayedDrivers().forEach((d, i) => { if (raw[i]) map[d.id] = raw[i]; });
+    drivers.forEach((d, i) => { if (raw[i]) map[d.id] = raw[i]; });
   }
   return map;
 }
@@ -1570,7 +1364,6 @@ function toggleReturnTrip(id) {
   pushUndo();
   t.isReturn = !isReturnTrip(t);
   saveData();
-  cloudUpsertTrip(t);
   closeTripActionMenus();
   render();
 }
@@ -1611,12 +1404,11 @@ const isHighlighted = trip.highlight === true || (trip.highlight !== false && is
       </div>
     </div></td>`;
 
-  applyTripColOrderToRow(tr);
   return tr;
 }
 
 function driverStatusRank(status) {
-  if (status === "NOLOAD" || status === "CANCELLED" || status === "NORETURN") return 1;
+  if (status === "CANCELLED") return 1;
   if (status === "DONE") return 2;
   if (status === "LOADED") return 3;
   if (status === "ASSIGNED") return 4;
@@ -1690,11 +1482,9 @@ function patchTripStatusRow(trip) {
 }
 
 function updateSummaryCountsOnly() {
-  let total = 0, unassigned = 0, done = 0, cancelled = 0, hidden = 0;
+  let total = 0, done = 0, cancelled = 0;
   for (const t of trips) {
-    if (t.hidden) { hidden++; continue; }
     total++;
-    if (!t.pickupDriver && !t.returnDriver) unassigned++;
     if (t.pickupStatus === "DONE" || t.returnStatus === "DONE") done++;
     if (t.pickupStatus === "CANCELLED" || t.returnStatus === "CANCELLED") cancelled++;
   }
@@ -1761,7 +1551,7 @@ function createDriverTable() {
   table.className = "driverTable";
   table.id = "driverTable";
 
-  const viewDrivers = displayedDrivers();
+  const viewDrivers = drivers;
   const widthMap = getDriverWidthMap();
   const colgroup = document.createElement("colgroup");
   viewDrivers.forEach((d) => {
@@ -1780,8 +1570,8 @@ function createDriverTable() {
     th.innerHTML = `
       <div class="driverHeaderCell">
         <button type="button" class="driverNameBtn" title="Click to assign trips">${escapeHtml(driver.name)}</button>
-        <textarea class="driverNoteInput popupInput" placeholder="notes"
-          oninput="updateDriverNote('${driver.id}',this.value)">${escapeHtml(driver.note || "")}</textarea>
+        <textarea class="driverNoteInput" placeholder="notes"
+          onchange="updateDriverNote('${driver.id}',this.value)">${escapeHtml(driver.note || "")}</textarea>
       </div>`;
     const nameBtn = th.querySelector(".driverNameBtn");
     if (nameBtn) nameBtn.addEventListener("click", () => openAssignTripModal(driver.name));
@@ -1812,10 +1602,6 @@ function createDriverTable() {
   wrap.appendChild(rowHandle);
   setupDriverRowResizer(wrap, rowHandle);
   return wrap;
-}
-function getSavedDriverColWidth(i) {
-  const widths = tabGet("driver_col_widths", []);
-  return widths[i] ? widths[i] + "px" : "";
 }
 function setDriverTablePixelWidth(table, cols) {
   const total = [...cols].reduce((sum, col) => {
@@ -1851,7 +1637,7 @@ function setupResizableDriverTable() {
             map[c.dataset.driverId] = Math.round(parseFloat(c.style.width) || c.getBoundingClientRect().width);
           }
         });
-        tabSet("driver_col_widths", map);
+        storeSet("driver_col_widths", map);
         setDriverTablePixelWidth(table, cols);
       });
     }
@@ -1878,7 +1664,37 @@ function setupDriverRowResizer(wrap, handle) {
   });
 }
 
+const EDIT_AREAS = "#allTripsList, #driversBoard";
+
+/** True while the user has typed something that is not saved yet */
+function isMidTyping() {
+  const el = document.activeElement;
+  return !!(el && el.matches("textarea, input") && el.closest(EDIT_AREAS) && el.value !== el.defaultValue);
+}
+
+/** Redraw, then put the cursor back in the same box */
+function keepFocus(draw) {
+  const el = document.activeElement;
+  let selector = "";
+  if (el && el.closest(EDIT_AREAS)) {
+    const tr = el.closest("tr[data-trip-id]");
+    const th = el.closest("th[data-driver-id]");
+    if (tr) selector = `tr[data-trip-id="${tr.dataset.tripId}"] td[data-col="${el.closest("td").dataset.col}"] :is(textarea, select)`;
+    else if (th) selector = `th[data-driver-id="${th.dataset.driverId}"] textarea`;
+  }
+  draw();
+  const next = selector && document.querySelector(selector);
+  if (next && next !== document.activeElement) next.focus({ preventScroll: true });
+}
+
 function renderAllTrips() {
+  keepFocus(drawAllTrips);
+}
+function renderDrivers() {
+  keepFocus(drawDrivers);
+}
+
+function drawAllTrips() {
   hideTripDetailPopup();
   const list = document.getElementById("allTripsList");
   const frag = document.createDocumentFragment();
@@ -1934,7 +1750,7 @@ function initDriverScrollButtons() {
   }
 }
 
-function renderDrivers() {
+function drawDrivers() {
   const board = document.getElementById("driversBoard");
   initDriverScrollButtons();
   const prevScrollLeft = board.scrollLeft;
@@ -1963,16 +1779,12 @@ function render() {
   if (_renderRaf) cancelAnimationFrame(_renderRaf);
   _renderRaf = requestAnimationFrame(() => {
     _renderRaf = 0;
-    let total = 0, unassigned = 0, done = 0, cancelled = 0;
-    for (const t of trips) {
-      total++;
-      if (!t.pickupDriver && !t.returnDriver) unassigned++;
-      if (t.pickupStatus === "DONE" || t.returnStatus === "DONE") done++;
-      if (t.pickupStatus === "CANCELLED" || t.returnStatus === "CANCELLED") cancelled++;
+    if (isMidTyping()) {
+      // Redraw after the user leaves the box, so typing is not wiped
+      document.activeElement.addEventListener("blur", render, { once: true });
+      return;
     }
-    document.getElementById("totalTrips").textContent = total;
-    document.getElementById("doneCount").textContent = done;
-    document.getElementById("cancelledCount").textContent = cancelled;
+    updateSummaryCountsOnly();
     _laterTripIds = findLaterTrips();
     renderDrivers();
     renderAllTrips();
@@ -1980,9 +1792,6 @@ function render() {
 }
 
 /* Excel-like table column resizing */
-function applySavedTripColWidths() {
-  applyTripColumnLayout();
-}
 function setupResizableTable() {
   const table = document.getElementById("tripTable");
   if (!table) return;
@@ -2001,7 +1810,7 @@ function setupResizableTable() {
       let base = null;
       setupPointerResize(handle, (dx) => {
         const colEls = [...table.querySelectorAll("colgroup col")];
-        const col = table.querySelector(`colgroup col[data-col="${th.dataset.col}"]`) || cols[i];
+        const col = cols[i];
         const last = colEls[colEls.length - 1];
         if (!col || !last) return;
         if (!base) base = { w: col.getBoundingClientRect().width, lastW: last.getBoundingClientRect().width };
@@ -2042,7 +1851,6 @@ document.addEventListener("mousedown", e => {
   if (e.target.id === "historyModal") closeModal("historyModal");
   if (e.target.id === "importTripModal") closeModal("importTripModal");
   if (e.target.id === "assignDriverModal") closeModal("assignDriverModal");
-  if (e.target.id === "driverStatusModal") closeModal("driverStatusModal");
 });
 
 /* ===== Keyboard shortcuts =====
@@ -2067,7 +1875,7 @@ function closeAnyOpenModal() {
     closeAddTripByOutside(); // keeps existing "save if not empty" behavior
     return true;
   }
-  const ids = ["driversModal", "historyModal", "importTripModal", "assignDriverModal", "driverStatusModal"];
+  const ids = ["driversModal", "historyModal", "importTripModal", "assignDriverModal"];
   for (const id of ids) {
     const modal = document.getElementById(id);
     if (modal && modal.style.display === "flex") {
@@ -2119,37 +1927,25 @@ function clearAllTripsData() {
   pushUndo();
   trips = [];
   saveData();
-  cloudClearAllTrips();
   render();
   document.querySelectorAll(".dropMenu").forEach(m => m.style.display = "none");
 }
 
 function clearAllDriversData() {
-  if (!confirm("Clear all drivers? Assigned driver names on trips will become blank.")) return;
+  if (!confirm("Clear all drivers? Trips will stay, driver names will become blank.")) return;
   pushUndo();
   trips.forEach(t => {
     t.pickupDriver = "";
     t.returnDriver = "";
-    cloudUpsertTrip(t);
+    invalidateTripSearch(t);
   });
   drivers = [];
   saveData();
-  cloudReplaceAllDrivers([]);
+  renderDriversManager();
   render();
   document.querySelectorAll(".dropMenu").forEach(m => m.style.display = "none");
 }
 
-function clearAllData() {
-  if (!confirm("Clear all data and reset this tab to a fresh home page?")) return;
-  trips = [];
-  drivers = DEFAULT_DRIVERS.map(normalizeDriver);
-  histories = [];
-  undoStack = [];
-  redoStack = [];
-  ["trips", "drivers", "history", "undo", "redo", "trip_col_widths", "driver_col_widths", "driver_row_height", "trip_col_order", "driver_col_order"].forEach(tabRemove);
-  saveData();
-  render();
-}
 /* Drivers modal */
 function openDriversModal() {
   renderDriversManager();
@@ -2174,7 +1970,6 @@ function addDriverToHome(name) {
   const d = { id: makeId(), name, note: "" };
   drivers.push(d);
   saveData();
-  cloudUpsertDriver(d, drivers.length - 1);
   renderDriversManager();
   render();
 }
@@ -2191,12 +1986,11 @@ function removeDriverFromHome(id, ask = true) {
       let changed = false;
       if (t.pickupDriver === d.name) { t.pickupDriver = ""; changed = true; }
       if (t.returnDriver === d.name) { t.returnDriver = ""; changed = true; }
-      if (changed) { invalidateTripSearch(t); cloudUpsertTrip(t); }
+      if (changed) invalidateTripSearch(t);
     });
   }
   drivers = drivers.filter(x => x.id !== id);
   saveData();
-  cloudDeleteDriver(id);
   renderDriversManager();
   render();
 }
@@ -2210,10 +2004,9 @@ function deleteMasterDriver(name) {
     let changed = false;
     if (t.pickupDriver && sameName(t.pickupDriver, name)) { t.pickupDriver = ""; changed = true; }
     if (t.returnDriver && sameName(t.returnDriver, name)) { t.returnDriver = ""; changed = true; }
-    if (changed) { invalidateTripSearch(t); cloudUpsertTrip(t); }
+    if (changed) invalidateTripSearch(t);
   });
-  drivers.filter(d => sameName(d.name, name)).forEach(d => cloudDeleteDriver(d.id));
-  drivers = drivers.filter(d => !sameName(d.name, name));
+    drivers = drivers.filter(d => !sameName(d.name, name));
   saveData();
   renderDriversManager();
   render();
@@ -2249,26 +2042,10 @@ function renameDriver(old) {
     let changed = false;
     if (t.pickupDriver === old) { t.pickupDriver = name; changed = true; }
     if (t.returnDriver === old) { t.returnDriver = name; changed = true; }
-    if (changed) { invalidateTripSearch(t); cloudUpsertTrip(t); }
+    if (changed) invalidateTripSearch(t);
   });
-  drivers.forEach((d, i) => {
-    if (d.name === old) { d.name = name; cloudUpsertDriver(d, i); }
-  });
+  drivers.forEach(d => { if (d.name === old) d.name = name; });
   saveData();
-  renderDriversManager();
-  render();
-}
-function clearAllDrivers() {
-  if (!confirm("Clear all drivers? Trips will stay, driver names will become blank.")) return;
-  pushUndo();
-  trips.forEach(t => {
-    t.pickupDriver = "";
-    t.returnDriver = "";
-    cloudUpsertTrip(t);
-  });
-  drivers = [];
-  saveData();
-  cloudReplaceAllDrivers([]);
   renderDriversManager();
   render();
 }
@@ -2279,16 +2056,15 @@ function moveDriver(id, dir) {
   pushUndo();
   [drivers[i], drivers[j]] = [drivers[j], drivers[i]];
   saveData();
-  cloudReplaceAllDrivers(drivers);
   renderDriversManager();
   render();
 }
 function updateDriverNote(id, value) {
   const d = drivers.find(x => x.id === id);
   if (d) {
+    pushUndo();
     d.note = value;
     saveData();
-    cloudUpsertDriver(d, drivers.findIndex(x => x.id === id));
   }
 }
 function renderDriversManager() {
@@ -2336,8 +2112,6 @@ function renderDriversManager() {
 }
 
 /* History */
-const MAX_SAVED_HISTORIES = 30;
-
 function saveHistory() {
   const stamp = new Date().toLocaleString("en-IN", { hour12: true });
   const item = {
@@ -2346,12 +2120,7 @@ function saveHistory() {
     trips: JSON.parse(JSON.stringify(trips)),
     drivers: JSON.parse(JSON.stringify(drivers))
   };
-  pushUndo();
   histories.unshift(item);
-  // PERF FIX: histories had no cap, so every saved snapshot permanently
-  // added a full trips+drivers copy that got re-touched by every future
-  // pushUndo() and every saveData() write to sessionStorage. Keep only the
-  // most recent MAX_SAVED_HISTORIES.
   if (histories.length > MAX_SAVED_HISTORIES) histories.length = MAX_SAVED_HISTORIES;
   saveData();
 
@@ -2361,7 +2130,7 @@ function saveHistory() {
   a.download = `dispatch_history_${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
   a.click();
   URL.revokeObjectURL(a.href);
-  alert("History saved in browser storage. A JSON backup was also downloaded.");
+  alert("History saved on this device. A JSON backup was also downloaded.");
 }
 
 function importHistoryJson(){
@@ -2378,23 +2147,22 @@ function importHistoryJson(){
 function appendImportedBoard(historyItem) {
   const importedTrips = (historyItem.trips || []).map(t => ({
     ...t,
-    id: makeId(),          // avoid id collisions with existing trips
-    editing: false
+    id: makeId(), // avoid id collisions with existing trips
   }));
 
   const importedDrivers = (historyItem.drivers || [])
     .map(normalizeDriver)
     .map(d => ({ ...d, id: makeId() }));  // avoid id collisions with existing drivers
+  const added = uniqueDrivers(drivers.concat(importedDrivers)).slice(drivers.length);
 
+  pushUndo();
   trips = trips.concat(importedTrips);
-  drivers = drivers.concat(importedDrivers);
+  drivers = drivers.concat(added);
 
   saveData();
-  importedTrips.forEach(t => cloudUpsertTrip(t));
-  importedDrivers.forEach((d, i) => cloudUpsertDriver(d, drivers.length - importedDrivers.length + i));
   render();
 
-  alert(`Added ${importedTrips.length} trip(s) and ${importedDrivers.length} driver(s) to the current board.`);
+  alert(`Added ${importedTrips.length} trip(s) and ${added.length} driver(s) to the current board.`);
 }
 
 async function handleHistoryImport(event){
@@ -2411,8 +2179,6 @@ async function handleHistoryImport(event){
       trips: imported.trips || [],
       drivers: imported.drivers || []
     };
-
-    pushUndo();
 
     histories.unshift(historyItem);
     if (histories.length > MAX_SAVED_HISTORIES) histories.length = MAX_SAVED_HISTORIES;
@@ -2449,7 +2215,7 @@ function renderHistoryList() {
   box.innerHTML = histories.map(h => `
     <div class="historyRow">
       <div><b>${escapeHtml(h.savedAt)}</b><br><small>${h.trips.length} trips, ${h.drivers.length} drivers</small></div>
-      <button onclick="loadHistory('${h.id}')">View/Load</button>
+      <button class="blueBtn" onclick="loadHistory('${h.id}')">View/Load</button>
       <button class="deleteBtn" onclick="deleteHistory('${h.id}')">Delete</button>
     </div>`).join("") || `<div class="emptyText">No saved history.</div>`;
 }
@@ -2459,14 +2225,14 @@ function loadHistory(id) {
   if (confirm(`Load saved history from ${h.savedAt}? Current board will be replaced.`)) {
     pushUndo();
     trips = JSON.parse(JSON.stringify(h.trips));
-    drivers = JSON.parse(JSON.stringify(h.drivers)).map(normalizeDriver);
+    drivers = uniqueDrivers(JSON.parse(JSON.stringify(h.drivers)).map(normalizeDriver));
     saveData();
     closeModal("historyModal");
     render();
   }
 }
 function deleteHistory(id) {
-  pushUndo();
+  if (!confirm("Delete this saved history?")) return;
   histories = histories.filter(h => h.id !== id);
   saveData();
   renderHistoryList();
@@ -2764,32 +2530,38 @@ function isImportedNewTrip(t) {
   return importedNewTrips.some(nt => nt.passengerKey === t.passengerKey && nt.pickupTime === t.pickupTime);
 }
 
-function addImportedTripToBoard(importTrip) {
-  if (String(importTrip.line || "").startsWith("(REMOVED)")) {
-    alert("Removed trips cannot be added");
-    return;
-  }
-  pushUndo();
+function boardTripFromImport(importTrip) {
   const parsed = parseTrip(importTrip.line, "", "", importTrip.pickupTime, "");
-  parsed.raw = importTrip.line;
   parsed.pickupTime = normalizeTime(importTrip.pickupTime) || "ASAP";
   parsed.returnTime = normalizeTime((importTrip.line.match(/Return@\s*(\d{1,2}:\d{2}\s*(?:AM|PM))/i) || [])[1] || "") || "R/T";
   parsed.passenger = importTrip.passenger || parsed.passenger;
   parsed.notes = "";
   parsed.service = importTrip.service || parsed.service;
-  parsed.pickupStatus = "UNASSIGNED";
-  parsed.returnStatus = "UNASSIGNED";
-  trips.push(parsed);
-  importTrip.added = true;
+  return parsed;
+}
+
+function addImportedTrips(list, message) {
+  pushUndo();
+  list.forEach(importTrip => {
+    trips.push(boardTripFromImport(importTrip));
+    importTrip.added = true;
+  });
   saveData();
-  cloudUpsertTrip(parsed);
   render();
   renderImportedTrips();
-  setImportStatus("Trip added to All Added Trips", "done");
+  setImportStatus(message, "done");
+}
+
+function addImportedTripToBoard(importTrip) {
+  if (String(importTrip.line || "").startsWith("(REMOVED)")) {
+    alert("Removed trips cannot be added");
+    return;
+  }
+  addImportedTrips([importTrip], "Trip added to All Added Trips");
 }
 
 function addAllDisplayedTrips() {
-  if (!importedDisplayTrips || !importedDisplayTrips.length) {
+  if (!importedDisplayTrips.length) {
     alert("No trips to add");
     return;
   }
@@ -2798,27 +2570,7 @@ function addAllDisplayedTrips() {
     alert("All displayed trips are already added (or are removed)");
     return;
   }
-
-  pushUndo();
-  toAdd.forEach(importTrip => {
-    const parsed = parseTrip(importTrip.line, "", "", importTrip.pickupTime, "");
-    parsed.raw = importTrip.line;
-    parsed.pickupTime = normalizeTime(importTrip.pickupTime) || "ASAP";
-    parsed.returnTime = normalizeTime((importTrip.line.match(/Return@\s*(\d{1,2}:\d{2}\s*(?:AM|PM))/i) || [])[1] || "") || "R/T";
-    parsed.passenger = importTrip.passenger || parsed.passenger;
-    parsed.notes = "";
-    parsed.service = importTrip.service || parsed.service;
-    parsed.pickupStatus = "UNASSIGNED";
-    parsed.returnStatus = "UNASSIGNED";
-    trips.push(parsed);
-    importTrip.added = true;
-    cloudUpsertTrip(parsed);
-  });
-
-  saveData();
-  render();
-  renderImportedTrips();
-  setImportStatus(`Successfully added ${toAdd.length} trips to the board`, "done");
+  addImportedTrips(toAdd, `Successfully added ${toAdd.length} trips to the board`);
 }
 
 function renderImportedTrips() {

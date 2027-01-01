@@ -58,8 +58,6 @@
           </form>
           <button id="authLogoutBtn" class="smallBtn redBtn" style="display:none"
                   onclick="logoutFirebase()">Sign out</button>
-          <button id="authUploadBtn" class="smallBtn blueBtn" style="display:none"
-                  onclick="uploadLocalBoardToCloud()">Upload local → cloud</button>
         </div>
       </div>
     </div>
@@ -124,23 +122,9 @@
       <div class="modalAdd">
         <input id="newDriverName" placeholder="Driver name optional" />
         <button class="blueBtn" onclick="addDriverFromModal()">Add Driver</button>
-        <button class="redBtn" onclick="clearAllDrivers()">Clear All Drivers</button>
+        <button class="redBtn" onclick="clearAllDriversData()">Clear All Drivers</button>
       </div>
       <div id="driversManager"></div>
-    </div>
-  </div>
-
-  <div id="loginMergeModal" class="modal">
-    <div class="modalBox">
-      <div class="modalHead noCloseHead">
-        <b>Local data found on this device</b>
-      </div>
-      <div id="loginMergeBody" class="loginMergeBody"></div>
-      <div class="loginMergeActions">
-        <button id="loginMergeKeepLocal" class="smallBtn blueBtn">Keep this device's data</button>
-        <button id="loginMergeUseCloud" class="smallBtn redBtn">Use cloud data instead</button>
-      </div>
-      <div class="loginMergeNote">Either way, this device's current board is saved to History first, so nothing is lost — you can restore it later from "View Saved History".</div>
     </div>
   </div>
 
@@ -156,7 +140,7 @@
 
   <div id="addTripModal" class="modal">
     <div class="modalBox addTripModalBox">
-      <div class="modalHead noCloseHead">
+      <div class="modalHead">
         <b>Add Trip</b>
       </div>
       <div id="addTripFields"></div>

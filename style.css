@@ -306,13 +306,6 @@ body.resizingCol, body.resizingRow { user-select: none; touch-action: none; }
 .tripTable tr.tripMenuOpen { position: relative; z-index: 50; }
 /* Notes cell for trips going to/from a city other than Bakersfield */
 .tripTable td.outTownNotes { background: #f3fffa; }
-.colResizer {
-  position: absolute; right: 0; top: 0; width: 8px; height: 100%;
-  cursor: col-resize;
-}
-.colResizer:hover { background: #93c5fd; }
-body.resizingCol, body.resizingRow { user-select: none; }
-
 /* Trip row height = number of visible detail lines.
    Change --detail-lines (e.g. 3) to show more lines per row. */
 .tripTable {
@@ -405,11 +398,6 @@ body.resizingCol, body.resizingRow { user-select: none; }
 .bigModal { width: min(900px, 96vw); }
 .addTripModalBox { width: min(640px, 96vw); }
 .importTripModalBox { width: min(980px, 96vw); max-height: 88vh; }
-
-.loginMergeBody { font-size: 14px; line-height: 1.5; }
-.loginMergeBody p { margin: 0 0 8px; }
-.loginMergeActions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
-.loginMergeNote { color: #64748b; font-size: 12px; margin-top: 10px; }
 
 .modalHead {
   display: flex; justify-content: space-between; align-items: center;
