@@ -646,20 +646,9 @@ function normalizeTime(t) {
   let match = s.match(/^(\d{1,2})(?::?(\d{2}))?(am|pm)$/i);
   if (!match) return t;
 
-  let h = parseInt(match[1], 10);
-  let m = match[2] || "00";
+  const h = parseInt(match[1], 10);
+  const m = match[2] || "00";
   let ap = match[3].toUpperCase();
-
-  if (h > 12 && !s.includes(":")) {
-    const digits = s.replace(/am|pm/i, "");
-    if (digits.length === 3) {
-      h = parseInt(digits.slice(0, 1), 10);
-      m = digits.slice(1);
-    } else if (digits.length === 4) {
-      h = parseInt(digits.slice(0, 2), 10);
-      m = digits.slice(2);
-    }
-  }
 
   if (h < 1 || h > 12 || parseInt(m, 10) > 59) return t;
   return `${h}:${String(m).padStart(2, "0")} ${ap}`;
