@@ -1378,8 +1378,8 @@ const isHighlighted = trip.highlight === true || (trip.highlight !== false && is
     </div></td>
     <td data-col="status"><select class="statusSelect ${statusClass(trip.pickupStatus)}" title="Pick status" onchange="this.className='statusSelect '+statusClass(this.value);updateTripField('${trip.id}','pickupStatus',this.value)">${statusOptions(trip.pickupStatus)}</select></td>
     <td data-col="pickup">${timeSelectLazy(trip.pickupTime, "pickup", `updateTripField('${trip.id}','pickupTime',this.value)`)}</td>
-    <td data-col="notes"${isHighlighted ? ' class="outTownNotes"' : ""}><textarea class="notesTextArea" rows="1" placeholder="${escapeHtml(displayNotes)}" title="${escapeHtml(trip.notes || displayNotes)}" onchange="updateTripField('${trip.id}','notes',this.value)">${escapeHtml(trip.notes || "")}</textarea></td>
     <td data-col="name"><textarea class="patientInput patientTextArea${isReturnTrip(trip) ? " returnName" : ""}" rows="1" onchange="updateTripField('${trip.id}','passenger',this.value)">${escapeHtml(trip.passenger)}</textarea></td>
+    <td data-col="notes"${isHighlighted ? ' class="outTownNotes"' : ""}><textarea class="notesTextArea" rows="1" placeholder="${escapeHtml(displayNotes)}" title="${escapeHtml(trip.notes || displayNotes)}" onchange="updateTripField('${trip.id}','notes',this.value)">${escapeHtml(trip.notes || "")}</textarea></td>
     <td data-col="details"><div class="tripDetailCell">
       <textarea class="tripDetailsInput editableTripDetails" rows="2" onchange="updateTripRaw('${trip.id}',this.value)">${escapeHtml(trip.raw)}</textarea>
       <span class="tripAddedAt" title="${escapeHtml(formatAddedAtFull(trip.addedAt))}">${escapeHtml(formatAddedAtShort(trip.addedAt))}</span>
